@@ -5,6 +5,7 @@ import android.app.AlertDialog
 import android.app.DatePickerDialog
 import android.app.Dialog
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
@@ -42,6 +43,7 @@ import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.MediaController
 import android.widget.PopupMenu
+import android.widget.ProgressBar
 import android.widget.Spinner
 import android.widget.TextView
 import android.widget.VideoView
@@ -52,6 +54,7 @@ import java.util.Calendar
 import java.util.Date
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 
@@ -86,6 +89,7 @@ class MainActivity : Activity() {
     // Enquanto o outro app (WhatsApp etc.) recebe a foto, a cópia usada para encaminhar não é apagada.
     // O cofre tranca sempre ao sair do app, mesmo encaminhando.
     private var compartilhando = false
+    private var visivel = false
     // Foto aberta em tela cheia: fecha ao sair do app (não pode ficar uma foto do cofre à mostra)
     private var visualizador: Dialog? = null
     private var de: Date? = null
@@ -255,6 +259,9 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        visivel = true
+        // Voltou do WhatsApp/Instagram: o envio já pegou a cópia, então ela pode sumir
+        if (compartilhando) File(cacheDir, "compartilhar").deleteRecursively()
         compartilhando = false
         if (!temAcesso()) return
         if (!verificandoWhats && pastaAberta == null && !ServicoOrganizar.rodando && esperando < 0) protegerWhatsApp()
@@ -302,6 +309,7 @@ class MainActivity : Activity() {
     // Ao sair do app, as pastas ocultas trancam de novo
     override fun onStop() {
         super.onStop()
+        visivel = false
         handler.removeCallbacks(abrirCofre)
         // Ao fechar, apaga as pastas vazias do DCIM (se nada estiver sendo movido)
         if (!ServicoOrganizar.rodando && esperando < 0) Thread { try { Ferramentas.apagarPastasVazias() } catch (_: Exception) { } }.start()
@@ -949,12 +957,7 @@ class MainActivity : Activity() {
 
     // A Galeria não enxerga as pastas ocultas, então o app entrega o arquivo direto para o outro app
     private fun uriOculto(f: File): Uri? = try {
-        val arq = if (Ferramentas.criptografado(f)) {
-            // Do cofre: descriptografa uma cópia só para encaminhar
-            val c = File(File(cacheDir, "compartilhar"), Ferramentas.nomeReal(f))
-            Ferramentas.descriptografar(f, c)
-            c
-        } else if (f.absolutePath.startsWith(cacheDir.absolutePath + "/")) {
+        val arq = if (f.absolutePath.startsWith(cacheDir.absolutePath + "/")) {
             // A cópia aberta da pasta protegida some ao sair do app; usa uma cópia própria para encaminhar
             val c = File(File(cacheDir, "compartilhar"), f.name)
             c.parentFile?.mkdirs()
@@ -965,33 +968,95 @@ class MainActivity : Activity() {
 
     private fun encaminhar(itens: List<Midia>) {
         if (itens.isEmpty()) return
-        val (ocultos, normais) = itens.partition { oculto(it.arquivo) }
+        val (cofre, resto) = itens.partition { Ferramentas.criptografado(it.arquivo) }
+        val (ocultos, normais) = resto.partition { oculto(it.arquivo) }
+        val mimes = itens.map { Ferramentas.mimeDe(Ferramentas.nomeReal(it.arquivo)) }
+        // Do cofre: descriptografa antes, com barra de progresso; a lista de apps só abre no fim
+        prepararDoCofre(cofre) { urisCofre ->
+            Thread {
+                val urisOcultos = ocultos.mapNotNull { uriOculto(it.arquivo) }
+                runOnUiThread {
+                    if (normais.isEmpty()) { compartilhar(urisCofre + urisOcultos, mimes); return@runOnUiThread }
+                    val uris = ConcurrentHashMap<String, Uri>()
+                    val faltam = AtomicInteger(normais.size)
+                    val caminhos = normais.map { it.arquivo.absolutePath }.toTypedArray()
+                    MediaScannerConnection.scanFile(this, caminhos, null) { path, uri ->
+                        if (uri != null) uris[path] = uri
+                        if (faltam.decrementAndGet() == 0) runOnUiThread { compartilhar(caminhos.mapNotNull { uris[it] } + urisCofre + urisOcultos, mimes) }
+                    }
+                }
+            }.start()
+        }
+    }
+
+    // Descriptografa os itens do cofre para cópias temporárias em cache/compartilhar (nome com a extensão
+    // certa, em minúsculas), mostrando a porcentagem. Cancelar apaga o que já foi feito.
+    private fun prepararDoCofre(itens: List<Midia>, depois: (List<Uri>) -> Unit) {
+        if (itens.isEmpty()) { depois(emptyList()); return }
+        val pasta = File(cacheDir, "compartilhar")
+        val barra = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100 }
+        val texto = TextView(this).apply { text = "0%"; textSize = 16f; setGravity(Gravity.CENTER); setPadding(0, 10, 0, 0) }
+        val cancelado = AtomicBoolean(false)
+        val janela = AlertDialog.Builder(this)
+            .setTitle("Preparando ${itens.size} item(ns) para encaminhar...")
+            .setView(caixa(barra, texto))
+            .setCancelable(false)
+            .setNegativeButton("Cancelar") { _, _ -> cancelado.set(true) }
+            .show()
         Thread {
-            val urisOcultos = ocultos.mapNotNull { uriOculto(it.arquivo) }
+            val total = itens.sumOf { maxOf(1L, it.arquivo.length() - 16) }
+            var antes = 0L
+            var ultimo = -1
+            val uris = mutableListOf<Uri>()
+            val feitos = mutableListOf<File>()
+            var erro: String? = null
+            try {
+                for (m in itens) {
+                    val real = File(Ferramentas.nomeReal(m.arquivo))
+                    val ext = real.extension.lowercase()
+                    var dest = File(pasta, "${real.nameWithoutExtension}.$ext")
+                    var n = 1
+                    while (dest.exists()) { dest = File(pasta, "${real.nameWithoutExtension}_$n.$ext"); n++ }
+                    feitos.add(dest)
+                    Ferramentas.descriptografarRapido(m.arquivo, dest) { b ->
+                        val pct = ((antes + b) * 100 / total).toInt().coerceIn(0, 100)
+                        if (pct != ultimo) { ultimo = pct; runOnUiThread { barra.progress = pct; texto.text = "$pct%" } }
+                        !cancelado.get()
+                    }
+                    antes += maxOf(1L, m.arquivo.length() - 16)
+                    uris.add(FileProvider.getUriForFile(this, "$packageName.arquivos", dest))
+                }
+            } catch (_: InterruptedException) {
+            } catch (e: Exception) { erro = e.message ?: e.javaClass.simpleName }
+            if (cancelado.get() || erro != null) feitos.forEach { it.delete() }
             runOnUiThread {
-                if (normais.isEmpty()) { compartilhar(itens, urisOcultos); return@runOnUiThread }
-                val uris = ConcurrentHashMap<String, Uri>()
-                val faltam = AtomicInteger(normais.size)
-                val caminhos = normais.map { it.arquivo.absolutePath }.toTypedArray()
-                MediaScannerConnection.scanFile(this, caminhos, null) { path, uri ->
-                    if (uri != null) uris[path] = uri
-                    if (faltam.decrementAndGet() == 0) runOnUiThread { compartilhar(itens, caminhos.mapNotNull { uris[it] } + urisOcultos) }
+                try { janela.dismiss() } catch (_: Exception) { }
+                when {
+                    cancelado.get() -> { }
+                    // Saiu do app no meio: não abre a lista de apps sozinho e apaga as cópias
+                    !visivel -> feitos.forEach { it.delete() }
+                    erro != null -> aviso("Não consegui preparar para encaminhar: $erro")
+                    else -> depois(uris)
                 }
             }
         }.start()
     }
 
-    private fun compartilhar(itens: List<Midia>, lista: List<Uri>) {
+    // Manda como foto/vídeo com o tipo certo (image/jpeg, video/mp4...), nunca como documento,
+    // para o WhatsApp oferecer a visualização única
+    private fun compartilhar(lista: List<Uri>, mimes: List<String>) {
         if (lista.isEmpty()) { aviso("Não consegui preparar para encaminhar."); return }
+        val distintos = mimes.distinct()
         val tipo = when {
-            itens.all { it.video } -> "video/*"
-            itens.none { it.video } -> "image/*"
+            distintos.size == 1 -> distintos[0]
+            distintos.all { it.startsWith("image/") } -> "image/*"
+            distintos.all { it.startsWith("video/") } -> "video/*"
             else -> "*/*"
         }
         val i = if (lista.size == 1) Intent(Intent.ACTION_SEND).putExtra(Intent.EXTRA_STREAM, lista[0])
             else Intent(Intent.ACTION_SEND_MULTIPLE).putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(lista))
         i.type = tipo
-        i.clipData = ClipData.newRawUri("", lista[0]).apply { lista.drop(1).forEach { addItem(ClipData.Item(it)) } }
+        i.clipData = ClipData(ClipDescription("Fotos", distintos.toTypedArray()), ClipData.Item(lista[0])).apply { lista.drop(1).forEach { addItem(ClipData.Item(it)) } }
         i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         compartilhando = true
         startActivity(Intent.createChooser(i, "Encaminhar para"))

@@ -516,6 +516,54 @@ object Ferramentas {
         abrirDecifrado(f).use { inp -> dest.outputStream().use { out -> inp.copyTo(out, 65536) } }
     }
 
+    // Tipo do arquivo pelo nome (para o WhatsApp tratar como foto/vídeo, e não como documento)
+    fun mimeDe(nome: String): String = when (nome.substringAfterLast('.', "").lowercase()) {
+        "jpg", "jpeg" -> "image/jpeg"
+        "png" -> "image/png"
+        "webp" -> "image/webp"
+        "gif" -> "image/gif"
+        "heic" -> "image/heic"
+        "heif" -> "image/heif"
+        "mp4" -> "video/mp4"
+        "3gp" -> "video/3gpp"
+        "mkv" -> "video/x-matroska"
+        "mov" -> "video/quicktime"
+        "webm" -> "video/webm"
+        else -> "application/octet-stream"
+    }
+
+    // Mesma descriptografia de sempre (mesma chave e formato), mas lendo em blocos de 1 MB:
+    // bem mais rápido que o CipherInputStream, que trabalha de 512 em 512 bytes.
+    // progresso recebe quantos bytes já foram descriptografados; se devolver false, para (cancelado).
+    fun descriptografarRapido(f: File, dest: File, progresso: (Long) -> Boolean) {
+        dest.parentFile?.mkdirs()
+        f.inputStream().use { inp ->
+            val iv = ByteArray(16)
+            var lidos = 0
+            while (lidos < 16) {
+                val n = inp.read(iv, lidos, 16 - lidos)
+                if (n < 0) throw java.io.IOException("arquivo incompleto")
+                lidos += n
+            }
+            val c = Cipher.getInstance("AES/CTR/NoPadding")
+            c.init(Cipher.DECRYPT_MODE, chave(), IvParameterSpec(iv))
+            dest.outputStream().use { out ->
+                val buf = ByteArray(1 shl 20)
+                val saida = ByteArray(buf.size + 16)
+                var feitos = 0L
+                while (true) {
+                    val n = inp.read(buf)
+                    if (n <= 0) break
+                    out.write(saida, 0, c.update(buf, 0, n, saida))
+                    feitos += n
+                    if (!progresso(feitos)) throw InterruptedException("cancelado")
+                }
+                val fim = c.doFinal()
+                if (fim != null && fim.isNotEmpty()) out.write(fim)
+            }
+        }
+    }
+
     // Lê o arquivo criptografado já aberto, sem gravar nada no celular
     fun abrirDecifrado(f: File): InputStream {
         val inp = f.inputStream()
