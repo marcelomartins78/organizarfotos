@@ -46,6 +46,7 @@ import android.widget.PopupMenu
 import android.widget.ProgressBar
 import android.widget.Spinner
 import android.widget.TextView
+import android.widget.Toast
 import android.widget.VideoView
 import androidx.core.content.FileProvider
 import java.io.File
@@ -92,6 +93,19 @@ class MainActivity : Activity() {
     private var visivel = false
     // Foto aberta em tela cheia: fecha ao sair do app (não pode ficar uma foto do cofre à mostra)
     private var visualizador: Dialog? = null
+
+    // Cofre aberto fica aberto enquanto houver uso; 5 minutos sem mexer, fecha sozinho
+    private val TEMPO_COFRE = 5 * 60 * 1000L
+    private var ultimoMovimento = System.currentTimeMillis()
+    private var videoTocando: (() -> Boolean)? = null
+    private var avisarVisuUnica = false
+    private val vigiaCofre = object : Runnable {
+        override fun run() {
+            if (videoTocando?.invoke() == true) ultimoMovimento = System.currentTimeMillis()
+            if (pastaAberta != null && System.currentTimeMillis() - ultimoMovimento >= TEMPO_COFRE) trancarCofre()
+            handler.postDelayed(this, 10000)
+        }
+    }
     private var de: Date? = null
     private var ate: Date? = null
     private var grupos: List<List<Midia>>? = null
@@ -255,11 +269,13 @@ class MainActivity : Activity() {
             requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1)
         if (!temAcesso()) pedirAcesso()
         handler.post(monitor)
+        handler.postDelayed(vigiaCofre, 10000)
     }
 
     override fun onResume() {
         super.onResume()
         visivel = true
+        if (pastaAberta != null && System.currentTimeMillis() - ultimoMovimento >= TEMPO_COFRE) trancarCofre()
         // Voltou do WhatsApp/Instagram: o envio já pegou a cópia, então ela pode sumir
         if (compartilhando) File(cacheDir, "compartilhar").deleteRecursively()
         compartilhando = false
@@ -306,7 +322,7 @@ class MainActivity : Activity() {
         }.start()
     }
 
-    // Ao sair do app, as pastas ocultas trancam de novo
+    // Ao sair do app o cofre continua aberto; fecha sozinho após 5 min sem uso
     override fun onStop() {
         super.onStop()
         visivel = false
@@ -315,9 +331,14 @@ class MainActivity : Activity() {
         if (!ServicoOrganizar.rodando && esperando < 0) Thread { try { Ferramentas.apagarPastasVazias() } catch (_: Exception) { } }.start()
         // Ao sair do app: some a cópia usada para encaminhar (menos durante o encaminhar) e as cópias abertas do cofre
         if (!compartilhando) File(cacheDir, "compartilhar").deleteRecursively()
+        if (pastaAberta == null) File(cacheDir, "cofre").deleteRecursively()
+    }
+
+    private fun trancarCofre() {
         File(cacheDir, "cofre").deleteRecursively()
         if (pastaAberta != null) {
-            visualizador?.dismiss()
+            try { visualizador?.dismiss() } catch (_: Exception) { }
+            videoTocando = null
             pastaAberta = null
             grupos = null
             selecionadas.clear()
@@ -325,17 +346,20 @@ class MainActivity : Activity() {
             todas = guardadas ?: emptyList()
             jaProcurou = false
             aplicarFiltros()
+            if (visivel) Toast.makeText(this, "Cofre fechado (5 min sem uso).", Toast.LENGTH_LONG).show()
         }
     }
 
     override fun onDestroy() {
         handler.removeCallbacks(monitor)
         handler.removeCallbacks(abrirCofre)
+        handler.removeCallbacks(vigiaCofre)
         trabalho.shutdownNow()
         super.onDestroy()
     }
 
     override fun dispatchTouchEvent(e: MotionEvent): Boolean {
+        ultimoMovimento = System.currentTimeMillis()
         if (::lista.isInitialized) {
             pinca.onTouchEvent(e)
             // Com dois dedos é pinça: a lista não rola nem seleciona foto
@@ -799,7 +823,13 @@ class MainActivity : Activity() {
         var video: VideoView? = null
         val d = Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
         visualizador = d
-        val tela = FrameLayout(this)
+        videoTocando = { video?.isPlaying == true }
+        val tela = object : FrameLayout(this) {
+            override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+                ultimoMovimento = System.currentTimeMillis()
+                return super.dispatchTouchEvent(ev)
+            }
+        }
         tela.setBackgroundColor(Color.BLACK)
         val area = AreaArrastar()
         tela.addView(area, FrameLayout.LayoutParams(MATCH, MATCH))
@@ -934,7 +964,7 @@ class MainActivity : Activity() {
             topo.visibility = v
             barraBaixo.visibility = v
         }
-        d.setOnDismissListener { video?.stopPlayback(); if (visualizador === d) visualizador = null }
+        d.setOnDismissListener { video?.stopPlayback(); if (visualizador === d) { visualizador = null; videoTocando = null } }
         mostrar()
         d.setContentView(tela)
         @Suppress("DEPRECATION")
@@ -971,6 +1001,7 @@ class MainActivity : Activity() {
         val (cofre, resto) = itens.partition { Ferramentas.criptografado(it.arquivo) }
         val (ocultos, normais) = resto.partition { oculto(it.arquivo) }
         val mimes = itens.map { Ferramentas.mimeDe(Ferramentas.nomeReal(it.arquivo)) }
+        avisarVisuUnica = cofre.isNotEmpty() || ocultos.isNotEmpty()
         // Do cofre: descriptografa antes, com barra de progresso; a lista de apps só abre no fim
         prepararDoCofre(cofre) { urisCofre ->
             Thread {
@@ -1058,8 +1089,18 @@ class MainActivity : Activity() {
         i.type = tipo
         i.clipData = ClipData(ClipDescription("Fotos", distintos.toTypedArray()), ClipData.Item(lista[0])).apply { lista.drop(1).forEach { addItem(ClipData.Item(it)) } }
         i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        compartilhando = true
-        startActivity(Intent.createChooser(i, "Encaminhar para"))
+        val abrirLista = {
+            compartilhando = true
+            startActivity(Intent.createChooser(i, "Encaminhar para"))
+        }
+        if (!avisarVisuUnica) abrirLista()
+        else AlertDialog.Builder(this)
+            .setTitle("Visualização única")
+            .setMessage("No WhatsApp, antes de enviar, toque no 1 (ao lado do botão Enviar) para mandar em visualização única.\n\nFunciona com 1 foto ou 1 vídeo por vez.")
+            .setPositiveButton("Entendi") { _, _ -> abrirLista() }
+            .setNegativeButton("Cancelar") { _, _ -> File(cacheDir, "compartilhar").deleteRecursively() }
+            .setCancelable(false)
+            .show()
     }
 
     // ---------- Mover / Renomear ----------
