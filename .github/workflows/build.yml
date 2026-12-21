@@ -1,5 +1,7 @@
 name: Gerar APK
 on: [push, workflow_dispatch]
+permissions:
+  contents: write
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -20,3 +22,13 @@ jobs:
         with:
           name: organizar-fotos-apk
           path: app/build/outputs/apk/debug/*.apk
+      - name: Publicar APK para o "Verificar atualização" do app
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NOTAS: ${{ github.ref_name }} - ${{ github.event.head_commit.message }}
+        run: |
+          cp app/build/outputs/apk/debug/*.apk organizar-fotos.apk
+          gh release create "v${{ github.run_number }}" organizar-fotos.apk \
+            --target "${{ github.sha }}" \
+            --title "Organizar Fotos versão ${{ github.run_number }}" \
+            --notes "$NOTAS" --latest

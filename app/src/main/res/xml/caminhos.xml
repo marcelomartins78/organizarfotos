@@ -3,4 +3,5 @@
 <paths>
     <external-path name="armazenamento" path="." />
     <cache-path name="temporario" path="compartilhar/" />
+    <cache-path name="atualizacao" path="atualizacao/" />
 </paths>
