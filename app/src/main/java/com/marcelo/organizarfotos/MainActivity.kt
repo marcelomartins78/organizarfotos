@@ -230,7 +230,7 @@ class MainActivity : Activity() {
         if (enviando) {
             enviando = false
             handler.removeCallbacks(limparEnvio)
-            handler.postDelayed(limparEnvio, 120000)
+            handler.postDelayed(limparEnvio, 3000)
         }
         if (!jaProcurou && temAcesso()) procurar()
     }
@@ -687,8 +687,22 @@ class MainActivity : Activity() {
             else Intent(Intent.ACTION_SEND_MULTIPLE).putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(lista))
         i.type = tipo
         i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        enviando = true
-        startActivity(Intent.createChooser(i, "Encaminhar para"))
+        val abrir = {
+            enviando = true
+            startActivity(Intent.createChooser(i, "Encaminhar para"))
+        }
+        val doCofre = itens.any {
+            val c = it.arquivo.absolutePath
+            c.startsWith(File(cacheDir, "cofre").absolutePath) || c.startsWith(Ferramentas.cofre.absolutePath)
+        }
+        if (!doCofre) abrir()
+        else AlertDialog.Builder(this)
+            .setTitle("Visualização única")
+            .setMessage("No WhatsApp, antes de enviar, toque no 1 (ao lado do botão Enviar) para mandar em visualização única.\n\nFunciona com 1 foto ou 1 vídeo por vez.")
+            .setPositiveButton("Entendi") { _, _ -> abrir() }
+            .setNegativeButton("Cancelar") { _, _ -> pastaEnvio().deleteRecursively() }
+            .setCancelable(false)
+            .show()
     }
 
     // ---------- Mover / Renomear ----------
@@ -746,6 +760,7 @@ class MainActivity : Activity() {
             "👥  Repetidas" to { menuRepetidas() },
             "♻️  Lixeira" to { abrirLixeira() },
             "🌓  Tema" to { escolherTema() },
+            "⬇️  Verificar atualização" to { verificarAtualizacao() },
             "❎  Limpar seleção" to { selecionadas.clear(); atualizarLista() }
         )
         val p = PopupMenu(this, ancora)
@@ -954,6 +969,110 @@ class MainActivity : Activity() {
             Ferramentas.apagarDeVez(arquivos)
             runOnUiThread { aviso("Apagado(s) de vez: ${arquivos.size}") }
         }.start()
+    }
+
+    // ---------- Atualização (baixa o APK novo do GitHub e abre a instalação) ----------
+    private fun verificarAtualizacao() {
+        val versaoAtual = try { packageManager.getPackageInfo(packageName, 0).longVersionCode } catch (_: Exception) { 0L }
+        info.text = "Verificando atualização..."
+        Thread {
+            var nova = 0L
+            var link: String? = null
+            var erro = false
+            try {
+                val c = java.net.URL("https://api.github.com/repos/marcelomartins78/organizarfotos/releases/latest").openConnection() as java.net.HttpURLConnection
+                c.connectTimeout = 15000
+                c.readTimeout = 15000
+                c.setRequestProperty("Accept", "application/vnd.github+json")
+                val j = org.json.JSONObject(c.inputStream.bufferedReader().use { it.readText() })
+                nova = j.optString("tag_name").removePrefix("v").toLongOrNull() ?: 0L
+                val assets = j.optJSONArray("assets")
+                if (assets != null) for (k in 0 until assets.length()) {
+                    val a = assets.getJSONObject(k)
+                    if (a.optString("name").endsWith(".apk")) { link = a.optString("browser_download_url"); break }
+                }
+            } catch (_: Exception) { erro = true }
+            runOnUiThread {
+                info.text = ""
+                when {
+                    erro -> aviso("Não consegui verificar. Confira a internet e tente de novo.")
+                    link == null || nova <= versaoAtual -> aviso("O app já está na versão mais nova (versão $versaoAtual).")
+                    else -> confirmar("Tem versão nova ($nova). Você está na $versaoAtual.\n\nBaixar e atualizar agora? Nada do cofre é perdido.") { baixarAtualizacao(link!!) }
+                }
+            }
+        }.start()
+    }
+
+    private fun baixarAtualizacao(link: String) {
+        val barra = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100; progress = 0 }
+        val texto = TextView(this).apply { text = "Baixando... 0%"; setPadding(0, 0, 0, 24) }
+        val caixaP = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(48, 32, 48, 16)
+            addView(texto)
+            addView(barra)
+        }
+        val cancelado = AtomicBoolean(false)
+        val janela = AlertDialog.Builder(this)
+            .setTitle("Atualizando o app")
+            .setView(caixaP)
+            .setCancelable(false)
+            .setNegativeButton("Cancelar") { _, _ -> cancelado.set(true) }
+            .show()
+        Thread {
+            val pasta = File(cacheDir, "atualizacao")
+            pasta.deleteRecursively()
+            pasta.mkdirs()
+            val apk = File(pasta, "organizar-fotos.apk")
+            var ok = false
+            try {
+                val c = java.net.URL(link).openConnection() as java.net.HttpURLConnection
+                c.instanceFollowRedirects = true
+                c.connectTimeout = 15000
+                c.readTimeout = 30000
+                val total = c.contentLengthLong
+                var feito = 0L
+                var ultimo = 0L
+                c.inputStream.use { inp ->
+                    apk.outputStream().use { out ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            if (cancelado.get()) throw java.io.IOException("cancelado")
+                            val n = inp.read(buf)
+                            if (n < 0) break
+                            out.write(buf, 0, n)
+                            feito += n
+                            val agora = System.currentTimeMillis()
+                            if (total > 0 && agora - ultimo > 200) {
+                                ultimo = agora
+                                val pct = (feito * 100 / total).toInt().coerceIn(0, 100)
+                                runOnUiThread { barra.progress = pct; texto.text = "Baixando... $pct%" }
+                            }
+                        }
+                    }
+                }
+                ok = apk.length() > 0
+            } catch (_: Exception) { apk.delete() }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                try { janela.dismiss() } catch (_: Exception) { }
+                if (cancelado.get()) { pasta.deleteRecursively(); return@runOnUiThread }
+                if (!ok) { aviso("Não consegui baixar a atualização."); return@runOnUiThread }
+                instalarApk(apk)
+            }
+        }.start()
+    }
+
+    private fun instalarApk(apk: File) {
+        if (!packageManager.canRequestPackageInstalls()) {
+            aviso("Libere \"Instalar apps desconhecidos\" para o Organizar Fotos na tela que vai abrir, volte e toque de novo em Verificar atualização.")
+            startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
+            return
+        }
+        val uri = FileProvider.getUriForFile(this, "com.marcelo.organizarfotos.envio", apk)
+        val i = Intent(Intent.ACTION_VIEW).setDataAndType(uri, "application/vnd.android.package-archive")
+        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        startActivity(i)
     }
 
     // ---------- Tema ----------
