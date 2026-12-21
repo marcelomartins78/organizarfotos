@@ -39,16 +39,20 @@ import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.MediaController
 import android.widget.PopupMenu
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.Spinner
 import android.widget.TextView
+import android.widget.Toast
 import android.widget.VideoView
+import androidx.core.content.FileProvider
 import java.io.File
 import java.security.SecureRandom
 import java.util.Calendar
 import java.util.Date
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 class MainActivity : Activity() {
@@ -126,6 +130,7 @@ class MainActivity : Activity() {
         setTheme(if (escuro) android.R.style.Theme_DeviceDefault_NoActionBar else android.R.style.Theme_DeviceDefault_Light_NoActionBar)
         super.onCreate(savedInstanceState)
         File(cacheDir, "cofre").deleteRecursively()
+        File(cacheDir, "envio").deleteRecursively()
         lado = (resources.displayMetrics.widthPixels - 32) / colunas
         val tela = LinearLayout(this)
         tela.orientation = LinearLayout.VERTICAL
@@ -222,6 +227,11 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        if (enviando) {
+            enviando = false
+            handler.removeCallbacks(limparEnvio)
+            handler.postDelayed(limparEnvio, 120000)
+        }
         if (!jaProcurou && temAcesso()) procurar()
     }
 
@@ -587,19 +597,87 @@ class MainActivity : Activity() {
         encaminhar(todas.filter { it.arquivo.absolutePath in selecionadas })
     }
 
+    // Encaminhar: faz uma cópia temporária (com barra de progresso), envia a cópia
+    // e depois apaga a cópia de vez. O original não é tocado.
+    private fun pastaEnvio() = File(cacheDir, "envio")
+    private val limparEnvio = Runnable { pastaEnvio().deleteRecursively() }
+    private var enviando = false
+
     private fun encaminhar(itens: List<Midia>) {
         if (itens.isEmpty()) return
-        val uris = ConcurrentHashMap<String, Uri>()
-        val faltam = AtomicInteger(itens.size)
-        val caminhos = itens.map { it.arquivo.absolutePath }.toTypedArray()
-        MediaScannerConnection.scanFile(this, caminhos, null) { path, uri ->
-            if (uri != null) uris[path] = uri
-            if (faltam.decrementAndGet() == 0) runOnUiThread { compartilhar(itens, caminhos.mapNotNull { uris[it] }) }
+        handler.removeCallbacks(limparEnvio)
+        val total = itens.sumOf { it.arquivo.length() }.coerceAtLeast(1L)
+        val barra = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100; progress = 0 }
+        val texto = TextView(this).apply { text = "Preparando 1 de ${itens.size} — 0%"; setPadding(0, 0, 0, 24) }
+        val caixa = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(48, 32, 48, 16)
+            addView(texto)
+            addView(barra)
         }
+        val cancelado = AtomicBoolean(false)
+        val janela = AlertDialog.Builder(this)
+            .setTitle("Preparando para encaminhar")
+            .setView(caixa)
+            .setCancelable(false)
+            .setNegativeButton("Cancelar") { _, _ -> cancelado.set(true) }
+            .show()
+        Thread {
+            val pasta = pastaEnvio()
+            pasta.deleteRecursively()
+            pasta.mkdirs()
+            val uris = ArrayList<Uri>()
+            val enviados = ArrayList<Midia>()
+            var feito = 0L
+            var falhas = 0
+            var ultimo = 0L
+            itens.forEachIndexed { i, m ->
+                if (cancelado.get()) return@forEachIndexed
+                val destino = File(File(pasta, i.toString()), m.arquivo.name)
+                try {
+                    destino.parentFile?.mkdirs()
+                    m.arquivo.inputStream().use { inp ->
+                        destino.outputStream().use { out ->
+                            val buf = ByteArray(256 * 1024)
+                            while (true) {
+                                if (cancelado.get()) throw java.io.IOException("cancelado")
+                                val n = inp.read(buf)
+                                if (n < 0) break
+                                out.write(buf, 0, n)
+                                feito += n
+                                val agora = System.currentTimeMillis()
+                                if (agora - ultimo > 200) {
+                                    ultimo = agora
+                                    val pct = (feito * 100 / total).toInt().coerceIn(0, 100)
+                                    val num = i + 1
+                                    runOnUiThread { barra.progress = pct; texto.text = "Preparando $num de ${itens.size} — $pct%" }
+                                }
+                            }
+                        }
+                    }
+                    uris.add(FileProvider.getUriForFile(this@MainActivity, "com.marcelo.organizarfotos.envio", destino))
+                    enviados.add(m)
+                } catch (_: Exception) {
+                    destino.delete()
+                    if (!cancelado.get()) falhas++
+                }
+            }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                try { janela.dismiss() } catch (_: Exception) { }
+                when {
+                    cancelado.get() -> pasta.deleteRecursively()
+                    uris.isEmpty() -> { pasta.deleteRecursively(); aviso("Não consegui preparar para encaminhar.") }
+                    else -> {
+                        if (falhas > 0) Toast.makeText(this, "$falhas item(ns) não puderam ser preparados.", Toast.LENGTH_LONG).show()
+                        compartilhar(enviados, uris)
+                    }
+                }
+            }
+        }.start()
     }
 
     private fun compartilhar(itens: List<Midia>, lista: List<Uri>) {
-        if (lista.isEmpty()) { aviso("Não consegui preparar para encaminhar. Itens de pastas ocultas não podem ser encaminhados."); return }
         val tipo = when {
             itens.all { it.video } -> "video/*"
             itens.none { it.video } -> "image/*"
@@ -609,6 +687,7 @@ class MainActivity : Activity() {
             else Intent(Intent.ACTION_SEND_MULTIPLE).putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(lista))
         i.type = tipo
         i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        enviando = true
         startActivity(Intent.createChooser(i, "Encaminhar para"))
     }
 
