@@ -105,6 +105,19 @@ class MainActivity : Activity() {
     private var puxando = false
     private val abrirCofre = Runnable { puxando = false; pedirPin { painelOcultas() } }
 
+    // Cofre aberto fica aberto enquanto houver uso; 5 minutos sem mexer, fecha sozinho
+    private val TEMPO_COFRE = 5 * 60 * 1000L
+    private var ultimoMovimento = System.currentTimeMillis()
+    private var visor: Dialog? = null
+    private var visorVideoTocando: (() -> Boolean)? = null
+    private val vigiaCofre = object : Runnable {
+        override fun run() {
+            if (visorVideoTocando?.invoke() == true) ultimoMovimento = System.currentTimeMillis()
+            if (pastaAberta != null && System.currentTimeMillis() - ultimoMovimento >= TEMPO_COFRE) trancarCofre()
+            handler.postDelayed(this, 10000)
+        }
+    }
+
     private val monitor = object : Runnable {
         override fun run() {
             if (ServicoOrganizar.rodando) {
@@ -223,10 +236,12 @@ class MainActivity : Activity() {
             requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1)
         if (!temAcesso()) pedirAcesso()
         handler.post(monitor)
+        handler.postDelayed(vigiaCofre, 10000)
     }
 
     override fun onResume() {
         super.onResume()
+        if (pastaAberta != null && System.currentTimeMillis() - ultimoMovimento >= TEMPO_COFRE) trancarCofre()
         if (enviando) {
             enviando = false
             handler.removeCallbacks(limparEnvio)
@@ -235,10 +250,17 @@ class MainActivity : Activity() {
         if (!jaProcurou && temAcesso()) procurar()
     }
 
-    // Ao sair do app, as pastas ocultas trancam de novo
+    // Ao sair do app o cofre continua aberto; fecha sozinho após 5 min sem uso
     override fun onStop() {
         super.onStop()
         handler.removeCallbacks(abrirCofre)
+        if (pastaAberta == null) File(cacheDir, "cofre").deleteRecursively()
+    }
+
+    private fun trancarCofre() {
+        try { visor?.dismiss() } catch (_: Exception) { }
+        visor = null
+        visorVideoTocando = null
         File(cacheDir, "cofre").deleteRecursively()
         if (pastaAberta != null) {
             pastaAberta = null
@@ -247,17 +269,20 @@ class MainActivity : Activity() {
             todas = guardadas ?: emptyList()
             jaProcurou = false
             aplicarFiltros()
+            Toast.makeText(this, "Cofre fechado (5 min sem uso).", Toast.LENGTH_LONG).show()
         }
     }
 
     override fun onDestroy() {
         handler.removeCallbacks(monitor)
         handler.removeCallbacks(abrirCofre)
+        handler.removeCallbacks(vigiaCofre)
         trabalho.shutdownNow()
         super.onDestroy()
     }
 
     override fun dispatchTouchEvent(e: MotionEvent): Boolean {
+        ultimoMovimento = System.currentTimeMillis()
         if (::lista.isInitialized) gesto(e)
         return super.dispatchTouchEvent(e)
     }
@@ -510,9 +535,16 @@ class MainActivity : Activity() {
         var pos = inicio.coerceIn(0, itens.size - 1)
         var video: VideoView? = null
         val d = Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
-        val tela = LinearLayout(this)
+        val tela = object : LinearLayout(this) {
+            override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+                ultimoMovimento = System.currentTimeMillis()
+                return super.dispatchTouchEvent(ev)
+            }
+        }
         tela.orientation = LinearLayout.VERTICAL
         tela.setBackgroundColor(Color.BLACK)
+        visor = d
+        visorVideoTocando = { video?.isPlaying == true }
         val area = FrameLayout(this)
         tela.addView(area, LinearLayout.LayoutParams(MATCH, 0, 1f))
         val contador = TextView(this)
@@ -585,7 +617,10 @@ class MainActivity : Activity() {
         }
         botaoBarra("✖") { d.dismiss() }
         tela.addView(barra)
-        d.setOnDismissListener { video?.stopPlayback() }
+        d.setOnDismissListener {
+            video?.stopPlayback()
+            if (visor === d) { visor = null; visorVideoTocando = null }
+        }
         mostrar()
         d.setContentView(tela)
         d.show()
