@@ -87,6 +87,7 @@ class MainActivity : Activity() {
     private var esperando = -1
     private var automatico = false
     private var verificandoWhats = false
+    private var perguntouFora = false
     // Enquanto o outro app (WhatsApp etc.) recebe a foto, a cópia usada para encaminhar não é apagada.
     // O cofre tranca sempre ao sair do app, mesmo encaminhando.
     private var compartilhando = false
@@ -280,8 +281,27 @@ class MainActivity : Activity() {
         if (compartilhando) File(cacheDir, "compartilhar").deleteRecursively()
         compartilhando = false
         if (!temAcesso()) return
-        if (!verificandoWhats && pastaAberta == null && !ServicoOrganizar.rodando && esperando < 0) protegerWhatsApp()
+        if (!verificandoWhats && pastaAberta == null && !ServicoOrganizar.rodando && esperando < 0) { if (!oferecerVoltaAoCofre()) protegerWhatsApp() }
         else if (!jaProcurou) procurar()
+    }
+
+    // Se alguma pasta do cofre ficou fora dele (ex.: DCIM/Protegida, aberta e visível na Galeria),
+    // pergunta se leva de volta. Devolve true se mostrou a pergunta.
+    private fun oferecerVoltaAoCofre(): Boolean {
+        if (perguntouFora) return false
+        val fora = try { Ferramentas.pastasForaDoCofre() } catch (_: Exception) { emptyList() }
+        if (fora.isEmpty()) return false
+        perguntouFora = true
+        val total = fora.sumOf { it.second }
+        val nomes = fora.joinToString("\n") { "• DCIM/${it.first.name} (${it.second})" }
+        AlertDialog.Builder(this)
+            .setTitle("🔒 Pasta do cofre fora do cofre")
+            .setMessage("Achei $total foto(s)/vídeo(s) do cofre fora dele, sem criptografia e aparecendo na Galeria:\n\n$nomes\n\nLevar de volta para o cofre agora? As subpastas voltam como pastas do cofre e tudo é criptografado de novo.")
+            .setPositiveButton("Levar para o cofre") { _, _ -> voltarPastasAoCofre(fora.map { it.first }) }
+            .setNegativeButton("Agora não") { _, _ -> protegerWhatsApp() }
+            .setCancelable(false)
+            .show()
+        return true
     }
 
     // Toda vez que o app abre, fotos e vídeos do WhatsApp vão direto para a pasta protegida

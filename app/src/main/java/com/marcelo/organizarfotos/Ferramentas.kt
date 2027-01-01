@@ -348,6 +348,12 @@ object Ferramentas {
     // A pasta DCIM/Protegida (ou Protegida_1...) é o que o "Devolver tudo" deixa no DCIM
     fun saiuDoCofre(dir: File): Boolean = dir.parentFile?.absolutePath == dcim.absolutePath && dir.name.startsWith(ESPECIAL)
 
+    // Pastas do cofre que ficaram fora dele (DCIM/Protegida, Protegida_1...), com quantas fotos/vídeos têm
+    fun pastasForaDoCofre(): List<Pair<File, Int>> =
+        (dcim.listFiles() ?: emptyArray()).filter { it.isDirectory && saiuDoCofre(it) }
+            .map { d -> d to d.walkTopDown().count { it.isFile && ehMidia(it) } }
+            .filter { it.second > 0 }
+
     // Leva uma pasta comum de volta para o cofre (as fotos são criptografadas depois, por trancarPendentes).
     // Se for a Protegida que saiu do cofre, as pastas de dentro voltam para o nível principal do cofre
     // e as fotos soltas (e as da antiga Recentes) para Recentes. Devolve os caminhos antigos das fotos.
@@ -403,7 +409,13 @@ object Ferramentas {
     // Devolve quantas pastas foram passadas; trancarPendentes criptografa as fotos depois.
     @Synchronized fun juntarNoCofre(): Int {
         trocarNomeEspecial()
-        val outras = lerIndice(cofre, indiceCofre).filter { !ehEspecial(it.first) }
+        val indexadas = lerIndice(cofre, indiceCofre).filter { !ehEspecial(it.first) }
+        val nomesIdx = indexadas.map { it.first.name }.toSet()
+        // Pastas soltas na raiz do cofre (sem estar no índice) também vão para dentro da Protegida
+        val soltas = (cofre.listFiles() ?: emptyArray()).filter {
+            it.isDirectory && !it.name.startsWith(".") && it.name != ESPECIAL && it.name !in nomesIdx
+        }.map { it to "" }
+        val outras = indexadas + soltas
         if (outras.isEmpty()) return 0
         val p = pastaEspecial() ?: return 0
         var n = 0
